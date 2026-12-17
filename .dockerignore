@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+vendor
+node_modules
+.phpunit.result.cache
+bootstrap/cache/*.php
+storage/logs/*
+storage/framework/views/*.php
+Jenkinsfile
+README.md
+docs
