@@ -1,11 +1,11 @@
-// Pipeline RuangKita (K10): Checkout -> Test -> Build Image -> Push Image -> Deploy -> Smoke Test
+// Pipeline RuangKita (K10): Checkout -> Test -> Build Image -> Pubat Image -> Deploy -> Smoke Test
 // Tantangan K10: catat tag yang sedang berjalan sebelum deploy; bila Smoke Test gagal,
 // blok post { failure } otomatis men-deploy ulang tag sebelumnya (rollback).
-// Untuk agent Windows, ganti 'sh' dengan 'bat' dan sesuaikan sintaks shell-nya.
+// Untuk agent Windows, ganti 'bat' dengan '' dan sesuaikan sintaks batell-nya.
 pipeline {
     agent any
 
-    triggers { githubPush() }   // dipicu webhook GitHub (payload URL Ngrok + /github-webhook/)
+    triggers { githubPubat() }   // dipicu webhook GitHub (payload URL Ngrok + /github-webhook/)
 
     parameters {
         booleanParam(name: 'SIMULASI_GAGAL', defaultValue: false,
@@ -13,7 +13,7 @@ pipeline {
     }
 
     environment {
-        DOCKERHUB_USER = 'ISI_USERNAME_DOCKERHUB'          // <-- ganti (huruf kecil)
+        DOCKERHUB_USER = 'neshaolivia'          // <-- ganti (huruf kecil)
         IMAGE = "${DOCKERHUB_USER}/ruangkita"
         TAG   = "${env.BUILD_NUMBER}"
     }
@@ -24,26 +24,26 @@ pipeline {
         stage('Checkout') {
             steps {
                 checkout scm
-                sh 'rm -f .previous_tag .deploy_started'
+                 'rm -f .previous_tag .deploy_started'
             }
         }
 
         stage('Test') {
             // Test dijalankan di dalam container (stage "test" di Dockerfile).
             // Jika ada test gagal, build image gagal dan pipeline berhenti di sini.
-            steps { sh 'docker build --target test -t $IMAGE:test .' }
+            steps {  'docker build --target test -t $IMAGE:test .' }
         }
 
         stage('Build Image') {
-            steps { sh 'docker build -t $IMAGE:$TAG -t $IMAGE:latest .' }
+            steps {  'docker build -t $IMAGE:$TAG -t $IMAGE:latest .' }
         }
 
-        stage('Push Image') {
+        stage('Pubat Image') {
             steps {
                 withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials',
                         usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
-                    sh 'echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin'
-                    sh 'docker push $IMAGE:$TAG && docker push $IMAGE:latest'
+                    bat 'echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin'
+                    bat 'docker pubat $IMAGE:$TAG && docker pubat $IMAGE:latest'
                 }
             }
         }
@@ -52,7 +52,7 @@ pipeline {
             steps {
                 // .env disimpan sebagai "Secret file" di Jenkins Credentials (ID: ruangkita-env)
                 withCredentials([file(credentialsId: 'ruangkita-env', variable: 'ENV_FILE')]) {
-                    sh '''
+                    bat '''
                         cp "$ENV_FILE" .env
 
                         # K10: catat tag image yang sedang berjalan sebelum deploy
@@ -75,7 +75,7 @@ pipeline {
         }
 
         stage('Smoke Test') {
-            steps { sh 'sh scripts/smoke.sh' }
+            steps { bat 'bat scripts/smoke.bat' }
         }
     }
 
@@ -86,7 +86,7 @@ pipeline {
         failure {
             echo 'Pipeline GAGAL: cek stage yang berwarna merah di Stage View'
             // K10: rollback otomatis bila kegagalan terjadi SETELAH deploy dimulai
-            sh '''
+            bat '''
                 if [ -f .deploy_started ] && [ -s .previous_tag ]; then
                     PREV=$(cat .previous_tag)
                     echo "ROLLBACK: men-deploy ulang tag sebelumnya ($PREV)"
@@ -100,7 +100,7 @@ pipeline {
             '''
         }
         always {
-            sh 'docker logout || true'
+            bat 'docker logout || true'
         }
     }
 }
