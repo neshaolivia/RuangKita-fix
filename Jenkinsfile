@@ -1,106 +1,130 @@
-// Pipeline RuangKita (K10): Checkout -> Test -> Build Image -> Pubat Image -> Deploy -> Smoke Test
-// Tantangan K10: catat tag yang sedang berjalan sebelum deploy; bila Smoke Test gagal,
-// blok post { failure } otomatis men-deploy ulang tag sebelumnya (rollback).
-// Untuk agent Windows, ganti 'bat' dengan '' dan sesuaikan sintaks batell-nya.
+// Pipeline RuangKita: Checkout -> Test -> Build Image -> Push Image -> Deploy -> Smoke Test
+// Berjalan di agent Windows (bat) maupun Linux (sh): perintah ditulis sekali lewat helper run().
+// Rollback otomatis: tag yang sedang berjalan dicatat sebelum deploy; bila Smoke Test gagal,
+// blok post { failure } men-deploy ulang tag sebelumnya.
+
+def run(String cmd) {
+    if (isUnix()) { sh cmd } else { bat cmd }
+}
+
+// Jalankan perintah dan kembalikan kode keluarnya (0 = sukses), tanpa menggagalkan stage.
+def status(String cmd) {
+    return isUnix() ? sh(script: cmd, returnStatus: true) : bat(script: "@${cmd}", returnStatus: true)
+}
+
+def output(String cmd) {
+    return (isUnix() ? sh(script: cmd, returnStdout: true) : bat(script: "@${cmd}", returnStdout: true)).trim()
+}
+
 pipeline {
     agent any
-
-    triggers { githubPush() }   // dipicu webhook GitHub (payload URL Ngrok + /github-webhook/)
+    triggers { githubPush() }
+    options { disableConcurrentBuilds(); timestamps() }
 
     parameters {
         booleanParam(name: 'SIMULASI_GAGAL', defaultValue: false,
-            description: 'Centang untuk merilis versi yang membuat /health gagal (demo rollback K10)')
+            description: 'Centang untuk merilis versi yang membuat /health gagal (demo rollback)')
     }
 
     environment {
-        DOCKERHUB_USER = 'neshaolivia'          // <-- ganti (huruf kecil)
-        IMAGE = "${DOCKERHUB_USER}/ruangkita"
-        TAG   = "${env.BUILD_NUMBER}"
+        // Username Docker Hub harus HURUF KECIL, kalau tidak "docker build -t" langsung gagal.
+        DOCKERHUB_USER  = 'neshaolivia'
+        IMAGE           = "${DOCKERHUB_USER}/ruangkita"
+        TAG             = "${env.BUILD_NUMBER}"
+        // ID credential di Jenkins (Manage Jenkins > Credentials)
+        ENV_CRED_ID     = 'ruangkita-env-file'        // Secret file berisi isi .env produksi
+        DOCKER_CRED_ID  = 'dockerhub-credentials'     // Username + Access Token Docker Hub
     }
-
-    options { timestamps() }
 
     stages {
         stage('Checkout') {
-            steps {
-                checkout scm
-                 'rm -f .previous_tag .deploy_started'
-            }
+            steps { checkout scm }
         }
 
         stage('Test') {
-            // Test dijalankan di dalam container (stage "test" di Dockerfile).
-            // Jika ada test gagal, build image gagal dan pipeline berhenti di sini.
-            steps {  'docker build --target test -t $IMAGE:test .' }
+            // Test dijalankan di stage "test" pada Dockerfile. Test gagal = build gagal = pipeline berhenti.
+            steps { script { run "docker build --platform linux/amd64 --target test -t ${IMAGE}:test ." } }
         }
 
         stage('Build Image') {
-            steps {  'docker build -t $IMAGE:$TAG -t $IMAGE:latest .' }
+            steps { script { run "docker build --platform linux/amd64 -t ${IMAGE}:${TAG} -t ${IMAGE}:latest ." } }
         }
 
         stage('Push Image') {
             steps {
-                withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials',
+                withCredentials([usernamePassword(credentialsId: env.DOCKER_CRED_ID,
                         usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
-                    bat 'echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin'
-                    bat 'docker pubat $IMAGE:$TAG && docker pubat $IMAGE:latest'
+                    script {
+                        // Groovy tidak ikut menyisipkan rahasia: shell yang membaca variabel lingkungan.
+                        if (isUnix()) {
+                            sh 'echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin'
+                        } else {
+                            bat 'echo %DH_PASS%| docker login -u %DH_USER% --password-stdin'
+                        }
+                        run "docker push ${IMAGE}:${TAG}"
+                        run "docker push ${IMAGE}:latest"
+                    }
                 }
             }
         }
 
         stage('Deploy') {
             steps {
-                // .env disimpan sebagai "Secret file" di Jenkins Credentials (ID: ruangkita-env)
-                withCredentials([file(credentialsId: 'ruangkita-env', variable: 'ENV_FILE')]) {
-                    bat '''
-                        cp "$ENV_FILE" .env
-
-                        # K10: catat tag image yang sedang berjalan sebelum deploy
-                        if docker inspect ruangkita_app >/dev/null 2>&1; then
-                            CURRENT=$(docker inspect --format '{{.Config.Image}}' ruangkita_app)
-                            echo "${CURRENT##*:}" > .previous_tag
-                            echo "Tag sebelumnya: $(cat .previous_tag)"
-                        else
-                            echo "Belum ada versi sebelumnya (deploy pertama)"
-                        fi
-                        touch .deploy_started
-
-                        export APP_TAG=$TAG
-                        export FORCE_HEALTH_FAIL=$SIMULASI_GAGAL
-                        docker compose pull app
-                        docker compose up -d
-                    '''
+                script {
+                    // Catat tag yang sedang berjalan SEBELUM deploy (untuk rollback)
+                    env.PREV_TAG = ''
+                    if (status('docker inspect ruangkita_app') == 0) {
+                        def img = output('docker inspect --format "{{.Config.Image}}" ruangkita_app')
+                        def tag = img.tokenize(':').last()
+                        if (tag != 'latest') { env.PREV_TAG = tag }
+                    }
+                    echo "Tag sebelumnya: '${env.PREV_TAG}'"
+                    env.DEPLOY_STARTED = 'true'
+                }
+                withCredentials([file(credentialsId: env.ENV_CRED_ID, variable: 'ENV_FILE')]) {
+                    script {
+                        if (isUnix()) { sh 'cp "$ENV_FILE" .env' } else { bat 'copy /Y "%ENV_FILE%" .env' }
+                    }
+                }
+                withEnv(["APP_TAG=${env.TAG}", "FORCE_HEALTH_FAIL=${params.SIMULASI_GAGAL}"]) {
+                    script {
+                        run 'docker compose pull app'
+                        run 'docker compose up -d'
+                    }
                 }
             }
         }
 
         stage('Smoke Test') {
-            steps { bat 'bat scripts/smoke.bat' }
+            steps {
+                script {
+                    // /health dipanggil dari DALAM container app, tidak bergantung jaringan Jenkins
+                    def ok = false
+                    for (int i = 1; i <= 10 && !ok; i++) {
+                        sleep time: 6, unit: 'SECONDS'
+                        ok = status('docker compose exec -T app curl -fsS -o /dev/null http://localhost/health') == 0
+                        echo "Smoke test percobaan ${i}: ${ok ? 'LULUS' : 'belum siap'}"
+                    }
+                    if (!ok) { error('Smoke test GAGAL: /health tidak mengembalikan 200') }
+                }
+            }
         }
     }
 
     post {
-        success {
-            echo "Pipeline SUKSES: ${env.IMAGE}:${env.TAG} ter-deploy dan /health = 200"
-        }
+        success { echo "Pipeline SUKSES: ${env.IMAGE}:${env.TAG} berjalan dan /health = 200" }
         failure {
-            echo 'Pipeline GAGAL: cek stage yang berwarna merah di Stage View'
-            // K10: rollback otomatis bila kegagalan terjadi SETELAH deploy dimulai
-            bat '''
-                if [ -f .deploy_started ] && [ -s .previous_tag ]; then
-                    PREV=$(cat .previous_tag)
-                    echo "ROLLBACK: men-deploy ulang tag sebelumnya ($PREV)"
-                    export APP_TAG=$PREV
-                    export FORCE_HEALTH_FAIL=false
-                    docker compose up -d
-                    echo "Rollback selesai. Aplikasi kembali ke versi $PREV"
-                else
-                    echo "Tidak ada rollback (gagal sebelum deploy atau belum ada versi sebelumnya)"
-                fi
-            '''
+            script {
+                if (env.DEPLOY_STARTED == 'true' && env.PREV_TAG) {
+                    echo "ROLLBACK: men-deploy ulang tag ${env.PREV_TAG}"
+                    withEnv(["APP_TAG=${env.PREV_TAG}", 'FORCE_HEALTH_FAIL=false']) {
+                        run 'docker compose up -d'
+                    }
+                } else {
+                    echo 'Tidak ada rollback (gagal sebelum deploy, atau belum ada versi sebelumnya).'
+                }
+            }
         }
-        always {
-            bat 'docker logout || true'
-        }
+        always { script { status('docker logout') } }
     }
 }
