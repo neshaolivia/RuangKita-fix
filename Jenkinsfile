@@ -5,7 +5,7 @@
 pipeline {
     agent any
 
-    triggers { githubPubat() }   // dipicu webhook GitHub (payload URL Ngrok + /github-webhook/)
+    triggers { githubPush() }   // dipicu webhook GitHub (payload URL Ngrok + /github-webhook/)
 
     parameters {
         booleanParam(name: 'SIMULASI_GAGAL', defaultValue: false,
@@ -38,7 +38,7 @@ pipeline {
             steps {  'docker build -t $IMAGE:$TAG -t $IMAGE:latest .' }
         }
 
-        stage('Pubat Image') {
+        stage('Push Image') {
             steps {
                 withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials',
                         usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
