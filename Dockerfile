@@ -1,23 +1,56 @@
-# Stage 1: Base
-FROM php:8.3-fpm-alpine AS base
-RUN apk add --no-cache $PHPIZE_DEPS oniguruma-dev libzip-dev icu-dev unzip git curl \
-    && docker-php-ext-install pdo pdo_mysql mbstring zip intl opcache
+# =====================================================================
+# Stage 1: dependency Composer LENGKAP (dengan dev) -> dipakai stage test
+# =====================================================================
+FROM composer:2 AS vendor-dev
+WORKDIR /app
+COPY composer.json composer.lock ./
+RUN composer install --no-interaction --prefer-dist --no-scripts --no-autoloader --ignore-platform-reqs
+
+# =====================================================================
+# Stage 2: dependency Composer PRODUKSI (tanpa dev) -> dipakai image final
+# =====================================================================
+FROM composer:2 AS vendor-prod
+WORKDIR /app
+COPY composer.json composer.lock ./
+RUN composer install --no-dev --no-interaction --prefer-dist --no-scripts --no-autoloader --ignore-platform-reqs
+
+# =====================================================================
+# Stage 3: test. Build GAGAL bila ada test yang gagal (quality gate).
+#   docker build --target test -t <user>/ruangkita:test .
+# =====================================================================
+FROM php:8.3-cli AS test
+WORKDIR /app
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+COPY --from=vendor-dev /app/vendor ./vendor
+COPY . .
+# .env hanya ada di stage test ini (stage production tidak memilikinya)
+RUN cp .env.example .env \
+    && composer dump-autoload --optimize --no-scripts \
+    && APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= php artisan package:discover --ansi \
+    && php artisan test
+
+# =====================================================================
+# Stage 4: production (PHP 8.3 + Apache). Stage terakhir = target default.
+# =====================================================================
+FROM php:8.3-apache AS production
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && docker-php-ext-install pdo_mysql \
+    && a2enmod rewrite \
+    && sed -ri 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/*.conf \
+    && sed -ri 's!/var/www/!/var/www/html/public!g' /etc/apache2/apache2.conf /etc/apache2/conf-available/*.conf \
+    && sed -ri 's/AllowOverride None/AllowOverride All/' /etc/apache2/apache2.conf
 WORKDIR /var/www/html
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
-
-# Stage 2: Test (dipakai Jenkins nanti)
-FROM base AS test
-COPY composer.json composer.lock ./
-RUN composer install --prefer-dist --no-scripts
+COPY --from=vendor-prod /app/vendor ./vendor
 COPY . .
-CMD ["php", "artisan", "test"]
-
-# Stage 3: Final (untuk production)
-FROM base AS final
-COPY composer.json composer.lock ./
-RUN composer install --no-scripts --prefer-dist
-COPY . .
-RUN composer dump-autoload --optimize \
+COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN composer dump-autoload --optimize --no-dev --no-scripts \
+    && rm -f /usr/bin/composer \
+    && sed -i 's/\r$//' /usr/local/bin/entrypoint.sh \
+    && chmod +x /usr/local/bin/entrypoint.sh \
     && chown -R www-data:www-data storage bootstrap/cache
-EXPOSE 9000
-CMD ["php-fpm"]
+EXPOSE 80
+ENTRYPOINT ["entrypoint.sh"]
+CMD ["apache2-foreground"]
